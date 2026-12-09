@@ -4,6 +4,12 @@ environment: prod
 # Absolute base for sitemap.xml and feed.xml. `jekyll serve` swaps in the local
 # address automatically, so this stays the production URL.
 url: "https://mh-amani.github.io"
+# Repo files that aren't site pages. Jekyll still adds its own defaults
+# (Gemfile, vendor/, node_modules, ...) to this list.
+exclude:
+  - CLAUDE.md
+  - README.md
+  - scripts
 plugins:
   - jekyll-scholar
   - jekyll-sitemap
