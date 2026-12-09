@@ -1,16 +1,28 @@
-# Keeps $...$ and $$...$$ math in Markdown posts away from kramdown.
+# Typesets the $...$ and $$...$$ math in Markdown posts with KaTeX at build time,
+# so pages arrive with finished math and the browser runs no math script.
 #
 # kramdown only knows $$...$$ math and starts a table on any line containing
 # "|", so Obsidian-style inline math such as $\pi_\theta(\cdot | x)$ gets split
 # into table cells, and "_", "*", "\{" inside $...$ are read as Markdown
 # (emphasis, escapes). Before rendering, every math span outside code is swapped
-# for a plain-text token; after rendering, each token becomes \(...\) (inline)
-# or \[...\] (display), which MathJax typesets (see _includes/mathjax.html).
+# for a plain-text token; after rendering, each token becomes KaTeX's output:
+# HTML for the page (styled by assets/katex/katex.min.css) and MathML for the
+# feed, which feed readers show without any stylesheet.
 #
 # Inline math follows pandoc's rule so prices stay text: the opening $ must be
 # followed by a non-space, the closing $ preceded by a non-space and not
 # followed by a digit ("$5 and $10" is not math). Write \$ for a literal dollar.
+#
+# KaTeX lacks two things MathJax (and Obsidian) have, handled here:
+#   - multline: becomes an aligned block, first line flush, the rest indented.
+#   - \label / \eqref / \ref across formulas: a labelled display takes its
+#     \tag{...} number (or the next free number if it has none) and an anchor;
+#     \eqref{label} becomes "(number)", linked when it is the whole formula.
+# Math KaTeX can't parse stops the build with the post and formula named.
 require "cgi"
+require "json"
+require "set"
+require "execjs"
 
 module Masani
   module ProtectMath
@@ -22,6 +34,31 @@ module Masani
       | \$\$(?<display>.+?)\$\$                                # display math
       | \$(?<inline>[^\s$](?:[^$\n]*?[^\s$\\])?)\$(?![$\d])    # inline math
     /mx
+
+    KATEX_JS = File.expand_path("../assets/katex/katex.min.js", __dir__)
+
+    # Runs every formula of a post in one call. Input and output travel as
+    # ASCII-only JSON, because ExecJS's macOS runtime (JavaScriptCore) decodes
+    # the runtime's output with the locale, which may not be UTF-8.
+    BATCH_JS = <<~'JS'
+      function renderBatch(json) {
+        var items = JSON.parse(json), out = [];
+        for (var i = 0; i < items.length; i++) {
+          var tex = items[i][0], display = items[i][1];
+          try {
+            out.push({
+              html: katex.renderToString(tex, {displayMode: display, throwOnError: true, strict: "ignore"}),
+              mathml: katex.renderToString(tex, {displayMode: display, throwOnError: true, strict: "ignore", output: "mathml"})
+            });
+          } catch (e) {
+            out.push({error: String(e && e.message || e)});
+          }
+        }
+        return JSON.stringify(out).replace(/[\u007f-\uffff]/g, function (c) {
+          return "\\u" + ("000" + c.charCodeAt(0).toString(16)).slice(-4);
+        });
+      }
+    JS
 
     module_function
 
@@ -72,13 +109,117 @@ module Masani
       pieces
     end
 
-    def restore(html, spans)
-      html.gsub(TOKEN_RE) do
-        kind, latex = spans[Regexp.last_match(1).to_i]
-        next Regexp.last_match(0) unless kind
+    def katex
+      @katex ||= ExecJS.compile(File.read(KATEX_JS, encoding: "UTF-8") + "\n" + BATCH_JS)
+    end
 
-        escaped = CGI.escapeHTML(latex)
-        kind == :display ? "\\[#{escaped}\\]" : "\\(#{escaped}\\)"
+    # Returns one {"html", "mathml", "anchor", "link"} hash per span.
+    def render(spans, path)
+      prepared = prepare(spans, path)
+      items = prepared.map { |p| [p[:tex], p[:kind] == :display] }
+      results = JSON.parse(katex.call("renderBatch", JSON.generate(items, ascii_only: true)))
+      results.each_with_index.map do |result, i|
+        if result["error"]
+          raise "protect_math: KaTeX can't typeset a formula in #{path}: #{result['error']}\n" \
+                "  #{spans[i][1].strip[0, 300]}"
+        end
+        result.merge("anchor" => prepared[i][:anchor], "link" => prepared[i][:link])
+      end
+    end
+
+    # Rewrites what KaTeX lacks (multline, cross-formula labels) per post.
+    def prepare(spans, path)
+      used = Set.new
+      spans.each { |_, tex| tex.scan(/\\tag\*?\{([^{}]*)\}/) { used << Regexp.last_match(1).strip } }
+      next_number = 0
+      numbers = {}
+      prepared = spans.map do |kind, tex|
+        tex = multline_to_aligned(tex)
+        anchor = nil
+        if kind == :display && (m = tex.match(/\\label\{([^{}]*)\}/))
+          name = label_name(m[1])
+          tag = tex[/\\tag\*?\{([^{}]*)\}/, 1]&.strip
+          unless tag
+            next_number += 1
+            next_number += 1 while used.include?(next_number.to_s)
+            tag = next_number.to_s
+            used << tag
+            tex = tex.sub(m[0], "\\tag{#{tag}}#{m[0]}")
+          end
+          numbers[name] = tag
+          anchor = anchor_id(name)
+        end
+        { kind: kind, tex: tex.gsub(/\\label\{[^{}]*\}/, ""), anchor: anchor }
+      end
+      prepared.each do |p|
+        whole = p[:tex].strip.match(/\A\\(eq)?ref\{([^{}]*)\}\z/)
+        p[:link] = anchor_id(label_name(whole[2])) if whole
+        p[:tex] = p[:tex].gsub(/\\(eq)?ref\{([^{}]*)\}/) do
+          eq, name = Regexp.last_match(1), label_name(Regexp.last_match(2))
+          number = numbers[name] or raise "protect_math: \\#{eq}ref{#{name}} in #{path} has no matching \\label"
+          eq ? "\\text{(#{number})}" : "\\text{#{number}}"
+        end
+      end
+      prepared
+    end
+
+    # Labels written in Markdown-era posts may carry escaped underscores.
+    def label_name(raw)
+      raw.gsub("\\_", "_").strip
+    end
+
+    def anchor_id(name)
+      name.gsub(/[^A-Za-z0-9_-]+/, "-")
+    end
+
+    # multline: first line flush left, later lines indented, unnumbered (as in
+    # Obsidian). Splits on top-level \\ only, so nested environments stay intact.
+    def multline_to_aligned(tex)
+      tex.gsub(/\\begin\{multline\*?\}(.*?)\\end\{multline\*?\}/m) do
+        lines = split_rows(Regexp.last_match(1)).map(&:strip).reject(&:empty?)
+        rows = lines.each_with_index.map { |line, i| i.zero? ? "& #{line}" : "& \\qquad #{line}" }
+        "\\begin{aligned}\n#{rows.join(" \\\\\n")}\n\\end{aligned}"
+      end
+    end
+
+    def split_rows(body)
+      rows = [+""]
+      depth = 0
+      i = 0
+      while i < body.length
+        if body[i] == "\\" && body[i + 1] == "\\" && depth.zero?
+          rows << +""
+          i += 2
+          next
+        end
+        if body[i] == "\\"
+          word = body[i..][/\A\\(begin|end)\{/, 1]
+          depth += 1 if word == "begin"
+          depth -= 1 if word == "end"
+          rows.last << body[i, 2]
+          i += 2
+          next
+        end
+        depth += 1 if body[i] == "{"
+        depth -= 1 if body[i] == "}"
+        rows.last << body[i]
+        i += 1
+      end
+      rows
+    end
+
+    def restore(html, spans, rendered, format)
+      html.gsub(TOKEN_RE) do
+        index = Regexp.last_match(1).to_i
+        result = rendered[index]
+        next Regexp.last_match(0) unless result
+
+        out = result[format]
+        if format == "html"
+          out = %(<a class="eqref" href="##{result['link']}">#{out}</a>) if result["link"]
+          out = %(<span id="#{result['anchor']}">#{out}</span>) if result["anchor"]
+        end
+        out
       end
     end
   end
@@ -95,6 +236,7 @@ Jekyll::Hooks.register :posts, :post_render do |doc|
   spans = doc.instance_variable_get(:@protected_math)
   next if spans.nil? || spans.empty?
 
-  doc.content = Masani::ProtectMath.restore(doc.content, spans)
-  doc.output = Masani::ProtectMath.restore(doc.output, spans) if doc.output
+  rendered = Masani::ProtectMath.render(spans, doc.relative_path)
+  doc.content = Masani::ProtectMath.restore(doc.content, spans, rendered, "mathml")
+  doc.output = Masani::ProtectMath.restore(doc.output, spans, rendered, "html") if doc.output
 end

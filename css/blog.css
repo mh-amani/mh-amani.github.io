@@ -331,18 +331,34 @@ body.post .article {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.article mjx-container[display="true"] {
+/* Math is typeset at build time by KaTeX (_plugins/protect_math.rb). KaTeX's
+   default 1.21em matches Helvetica's lowercase height but makes capitals and
+   digits look oversized next to the text; 1.1em sits between the two. */
+.article .katex {
+  font-size: 1.1em;
+}
+/* Words inside formulas (\text{...}) use the body font, as LaTeX's \text uses
+   the document's text font; symbols and operators stay in KaTeX's fonts. */
+.article .katex .text {
+  font-family: -apple-system, Helvetica, arial, sans-serif;
+}
+/* Display math scrolls inside its box when too wide. */
+.article .katex-display {
   overflow-x: auto;
   overflow-y: hidden;
   max-width: 100%;
+  padding: 0.1em 0;
 }
-/* Set by _includes/mathjax.html on inline formulas wider than their block. */
-.article mjx-container.mjx-wide {
+/* Set by _includes/katex.html on inline formulas wider than their block. */
+.article .katex.katex-wide {
   display: inline-block;
   max-width: 100%;
   overflow-x: auto;
   overflow-y: hidden;
   vertical-align: middle;
+}
+.article a.eqref {
+  text-decoration: none;
 }
 .article p > img:only-child {
   display: block;

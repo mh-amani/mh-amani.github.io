@@ -1,0 +1,24 @@
+<!-- Math is typeset at build time by _plugins/protect_math.rb; this is KaTeX's stylesheet and fonts. -->
+<link rel="stylesheet" href="{{ '/assets/katex/katex.min.css' | relative_url }}">
+<script>
+  // KaTeX breaks inline math only after a top-level relation or operator, so a
+  // formula that is still wider than its paragraph (say, one with long \text)
+  // gets `katex-wide` (css/blog.css) and scrolls sideways inside its line
+  // instead of widening the page. Without this script such a rare formula only
+  // overflows; everything else is already typeset.
+  (function () {
+    function markWide() {
+      document.querySelectorAll('.article .katex').forEach(function (k) {
+        if (k.closest('.katex-display')) return;
+        k.classList.remove('katex-wide');
+        var block = k.closest('p, li, td, th, blockquote, div');
+        if (block && k.getBoundingClientRect().width > block.clientWidth) {
+          k.classList.add('katex-wide');
+        }
+      });
+    }
+    document.addEventListener('DOMContentLoaded', markWide);
+    window.addEventListener('resize', markWide);
+    if (document.fonts) document.fonts.ready.then(markWide);
+  })();
+</script>

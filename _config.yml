@@ -10,7 +10,7 @@ plugins:
   - jekyll-feed
   - jekyll-katex
 katex:
-  js_path: "assets"  # Path used to search for katex.min.js
+  js_path: "assets/katex"  # katex.min.js for {% katexmm %} in _layouts/blog.html (same copy as protect_math.rb)
   rendering_options:
     # Default KaTeX rendering options. See https://github.com/Khan/KaTeX#rendering-options
     throw_error: false      # throwOnError - set to false if you want rendering to output error as text rather than a build error
