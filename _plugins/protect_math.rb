@@ -26,7 +26,6 @@ require "execjs"
 
 module Masani
   module ProtectMath
-    TOKEN_RE = /MJXPH(\d+)END/
     FENCE_RE = /\A\s*(`{3,}|~{3,})/
     SPAN_RE = /
         (?<code>(?<ticks>`+)(?:(?!\n[ \t]*\n).)+?\k<ticks>)   # inline code: keep
@@ -114,8 +113,9 @@ module Masani
     end
 
     # Returns one {"html", "mathml", "anchor", "link"} hash per span.
-    def render(spans, path)
-      prepared = prepare(spans, path)
+    # puncts maps a span index to the punctuation right after it in the page.
+    def render(spans, path, puncts = {})
+      prepared = prepare(spans, path, puncts)
       items = prepared.map { |p| [p[:tex], p[:kind] == :display] }
       results = JSON.parse(katex.call("renderBatch", JSON.generate(items, ascii_only: true)))
       results.each_with_index.map do |result, i|
@@ -128,7 +128,7 @@ module Masani
     end
 
     # Rewrites what KaTeX lacks (multline, cross-formula labels) per post.
-    def prepare(spans, path)
+    def prepare(spans, path, puncts = {})
       used = Set.new
       spans.each { |_, tex| tex.scan(/\\tag\*?\{([^{}]*)\}/) { used << Regexp.last_match(1).strip } }
       next_number = 0
@@ -151,7 +151,7 @@ module Masani
         end
         { kind: kind, tex: tex.gsub(/\\label\{[^{}]*\}/, ""), anchor: anchor }
       end
-      prepared.each do |p|
+      prepared.each_with_index do |p, index|
         whole = p[:tex].strip.match(/\A\\(eq)?ref\{([^{}]*)\}\z/)
         p[:link] = anchor_id(label_name(whole[2])) if whole
         p[:tex] = p[:tex].gsub(/\\(eq)?ref\{([^{}]*)\}/) do
@@ -159,6 +159,7 @@ module Masani
           number = numbers[name] or raise "protect_math: \\#{eq}ref{#{name}} in #{path} has no matching \\label"
           eq ? "\\text{(#{number})}" : "\\text{#{number}}"
         end
+        p[:tex] += "\\text{#{puncts[index]}}" if p[:kind] == :inline && puncts[index]
       end
       prepared
     end
@@ -208,18 +209,33 @@ module Masani
       rows
     end
 
-    def restore(html, spans, rendered, format)
-      html.gsub(TOKEN_RE) do
-        index = Regexp.last_match(1).to_i
+    # A token plus any punctuation right after it. Browsers may wrap between a
+    # formula and the comma after it, so punctuation right after inline math is
+    # moved into the formula as \text{,}: it then sits in KaTeX's last
+    # unbreakable piece, and screen readers still get it from the MathML.
+    TOKEN_PUNCT_RE = /MJXPH(\d+)END([.,;:!?)\]’”]*)/
+
+    def trailing_punct(html, spans)
+      html.scan(TOKEN_PUNCT_RE).each_with_object({}) do |(index, punct), map|
+        index = index.to_i
+        map[index] = punct if !punct.empty? && spans[index]&.first == :inline
+      end
+    end
+
+    def restore(html, spans, rendered, format, puncts)
+      html.gsub(TOKEN_PUNCT_RE) do
+        match = Regexp.last_match
+        index = match[1].to_i
+        punct = match[2]
         result = rendered[index]
-        next Regexp.last_match(0) unless result
+        next match[0] unless result
 
         out = result[format]
         if format == "html"
           out = %(<a class="eqref" href="##{result['link']}">#{out}</a>) if result["link"]
           out = %(<span id="#{result['anchor']}">#{out}</span>) if result["anchor"]
         end
-        out
+        puncts[index] == punct ? out : out + punct
       end
     end
   end
@@ -236,7 +252,8 @@ Jekyll::Hooks.register :posts, :post_render do |doc|
   spans = doc.instance_variable_get(:@protected_math)
   next if spans.nil? || spans.empty?
 
-  rendered = Masani::ProtectMath.render(spans, doc.relative_path)
-  doc.content = Masani::ProtectMath.restore(doc.content, spans, rendered, "mathml")
-  doc.output = Masani::ProtectMath.restore(doc.output, spans, rendered, "html") if doc.output
+  puncts = Masani::ProtectMath.trailing_punct(doc.content, spans)
+  rendered = Masani::ProtectMath.render(spans, doc.relative_path, puncts)
+  doc.content = Masani::ProtectMath.restore(doc.content, spans, rendered, "mathml", puncts)
+  doc.output = Masani::ProtectMath.restore(doc.output, spans, rendered, "html", puncts) if doc.output
 end
